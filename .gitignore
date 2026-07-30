@@ -12,7 +12,6 @@ Desktop.ini
 # --- Env / secrets ---
 .env
 .env.*
-!.env.example
 
 # --- Frontend (Next.js) ---
 frontend/node_modules/
@@ -37,13 +36,27 @@ backend/htmlcov/
 backend/dist/
 backend/*.egg-info/
 backend/.uv/
+backend/uploads/
 
-# --- RAG data (add when you store uploads locally) ---
+# --- RAG data (that may be stored locally) ---
 data/
 uploads/
 *.pdf
 !docs/**/*.pdf
+qdrant_data/
 
 # --- Logs ---
 *.log
 npm-debug.log*
+
+# Python caches anywhere
+__pycache__/
+*.py[cod]
+
+# Keep example env files
+!.env.example
+!backend/.env.example
+!**/.env.example
+
+# HuggingFace cache
+.cache/
