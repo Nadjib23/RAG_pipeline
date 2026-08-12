@@ -42,7 +42,7 @@ async def upload_document(file: UploadFile = File(...)):
     
     # Save to vectorstore
 
-    save_to_vectorstore(docs, doc_id)
+    save_to_vectorstore(docs)
 
     # create and return the document object
     doc = DocumentOut(

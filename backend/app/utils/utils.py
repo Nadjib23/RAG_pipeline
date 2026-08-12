@@ -1,17 +1,19 @@
-from fileinput import filename
+from langchain_core.documents.base import Document
 import os
 import shutil
 from fastapi import UploadFile, HTTPException, status
 from uuid import uuid4
 from pathlib import Path
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from pypdf import PdfReader
 import logging
-from sentence_transformers import SentenceTransformer
-from langchain_qdrant import QdrantVectorStore
-from app.models import embedding_model
+from langchain_qdrant import QdrantVectorStore, RetrievalMode
+from app.models import dense_embeddings, sparse_embeddings, reranker
 from langchain_core.documents import Document
 from app.config import settings
+from langchain_community.document_loaders import PyPDFLoader
+from qdrant_client.http.models import Filter, FieldCondition, MatchValue
+import re
+
 
 
 
@@ -20,6 +22,13 @@ logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parents[2]  # backend/
 UPLOADS_FOLDER = BASE_DIR / "uploads"
+
+def clean_pdf_text(text: str) -> str:
+    text = re.sub(r"(\w)-\n(\w)", r"\1\2", text)   
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    text = re.sub(r"(?<!\n)\n(?!\n)", " ", text) 
+    return text.strip()
 
 
 def save_document(file: UploadFile) -> tuple[str, str, str]:
@@ -59,48 +68,42 @@ def save_document(file: UploadFile) -> tuple[str, str, str]:
 
 def chunk_document(document_id: str, filename:str, filepath: str) -> list[Document]: #list[str]
 
-    reader = PdfReader(filepath)
+    loader = PyPDFLoader(filepath)
 
     logger.debug('Started extracting text page by page from the pdf')
-    document = ""
-    for page in reader.pages:
-        text = page.extract_text()
-        if text:
-            document += text + "\n"
+    raw_pages = loader.load()
     logger.debug('Successfuly extracted text from pdf')
 
+    for page in raw_pages:
+        page.page_content = clean_pdf_text(page.page_content)
+    
     logger.debug("Starting chunking using RecursiveCharacterTextSplitter ...")
-    text_splitter = RecursiveCharacterTextSplitter(chunk_size=100, chunk_overlap=10)
-    texts = text_splitter.split_text(document)
+    text_splitter = RecursiveCharacterTextSplitter(chunk_size=900, chunk_overlap=150)
+    chunks = text_splitter.split_documents(raw_pages)
     logger.debug("Chunking done")
 
-    # return document instead of chunks (Here texts mean chunks)
-    docs = [
-        Document(page_content=chunk,
-            metadata={
-                "document_id": document_id,
-                "filename": filename,
-                "chunk_index": idx,
-                "source": filepath,
-            },
-        )
-        for idx, chunk in enumerate(texts)
-    ]
 
-    return docs
+    for idx, chunk in enumerate[Document](chunks):
+        chunk.metadata["document_id"]= document_id
+        chunk.metadata["source"]= filename
+        chunk.metadata["chunk_index"]= idx
+
+    return chunks
 
 def embed_document(chunks: list[str]) -> list[list[float]]:   
 
     pass
 
-def save_to_vectorstore(docs: list[Document], document_id: str) -> None:
+def save_to_vectorstore(docs: list[Document]) -> None:
 
     ids = [str(uuid4()) for _ in docs]
     
     try :
         QdrantVectorStore.from_documents(
             docs,
-            embedding_model,
+            embedding=dense_embeddings,
+            sparse_embedding=sparse_embeddings,
+            retrieval_mode=RetrievalMode.HYBRID,
             url=settings.QDRANT_URL,
             collection_name=settings.QDRANT_COLLECTION,
             ids = ids
@@ -114,14 +117,136 @@ def save_to_vectorstore(docs: list[Document], document_id: str) -> None:
             detail="Failed to save document to vector store.",
         ) from e
 
-def retrieve (query: str, k=4):
 
-    vector_store = QdrantVectorStore(
-        url=settings.QDRANT_URL,
-        collection_name=settings.QDRANT_COLLECTION,
-        embedding=embedding_model,
-    )
+'''
+    The retrieval is meant to be built through multiple ways
+
+    - simple retrievak with similarity search
+    - retrieval with metadata filtering
+    - Hybrid retrieval with Embedding + BM25
+
+'''
+
+def simple_retrieve (query: str, metadata: dict = None, k=4) -> list[Document]:
+    
+    '''
+    This is a simple retrieval with only similarity search on embedding (dense embeddings) and metadata
+
+    This method uses as input:
+        - Query : The user's query
+        - metadata : A set of metadata
+    '''
+    ## Database connection
+
+    try :
+        vector_store = QdrantVectorStore.from_existing_collection(
+            url=settings.QDRANT_URL,
+            collection_name=settings.QDRANT_COLLECTION,
+            embedding=dense_embeddings,
+        )
+    except Exception as e:
+        logger.error("Failed to connect to Qdrant: %s", e)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to connect to Qdrant DB",
+        ) from e
+
+    # Retrieval using embedding (dense)
+    
+    must_conditions = [
+        FieldCondition(key=key, match=MatchValue(value=val))
+        for key, val in metadata.items()
+    ] if metadata else None
+
+    metadata_filters = Filter(must=must_conditions) if must_conditions else None
     
     retriever = vector_store.as_retriever(
-        search_kwargs={"k": 3}
+        search_kwargs=
+        {
+            "k": k,
+            "filter": metadata_filters
+        }
     )
+
+    docs = retriever.invoke(query)
+    
+    
+    return docs
+
+
+def hybrid_retrieve(query : str, metadata : dict = None, retrieval_mode = RetrievalMode.HYBRID, K_before_rerank:int = 20, K_after_rerank:int = 5 ) -> list[Document]:
+
+    '''
+    This is a hybrid retrieval meant to use dense and sparse vectors for similarity (with bm25)
+
+    This method uses as input:
+        - Query : The user's query
+        - metadata : A set of metadata
+    '''
+    
+    try :
+        vector_store = QdrantVectorStore.from_existing_collection(
+            url=settings.QDRANT_URL,
+            embedding=dense_embeddings,
+            sparse_embedding=sparse_embeddings,
+            retrieval_mode=retrieval_mode,
+            collection_name=settings.QDRANT_COLLECTION,
+        )
+    except Exception as e:
+        logger.error("Failed to connect to Qdrant: %s", e)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to connect to Qdrant DB",
+        ) from e
+    
+    #results = vector_store.similarity_search_with_score(
+    #    query,
+    #    k=20
+    #)
+
+    must_conditions = [
+        FieldCondition(key=key, match=MatchValue(value=val))
+        for key, val in metadata.items()
+    ] if metadata else None
+
+    metadata_filters = Filter(must=must_conditions) if must_conditions else None
+
+    retriever = vector_store.as_retriever(
+        search_kwargs=
+        {
+            "k": K_before_rerank,
+            "filter": metadata_filters
+        }
+    )
+
+    docs = retriever.invoke(query)
+
+    reranked_docs = reranking(query, docs)[:K_after_rerank]
+
+    final_docs = [doc for _,_,doc in reranked_docs]
+
+    return final_docs
+
+def reranking(query:str, docs:list[Document]) -> list[tuple[float, float, Document]]:
+
+    pairs = [
+        [query, doc.page_content]
+    for doc in docs
+    ]
+
+    scores = reranker.predict(pairs)
+
+    ranked = sorted(
+        zip(docs, scores),
+        key = lambda x:x[1],
+        reverse = True
+    )
+
+    ranked_docs = [(rank, score, doc) for rank, (doc, score) in enumerate(ranked, start=1)]
+
+
+    return ranked_docs
+
+
+
+    
