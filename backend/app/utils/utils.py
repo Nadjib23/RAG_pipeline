@@ -7,12 +7,15 @@ from pathlib import Path
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 import logging
 from langchain_qdrant import QdrantVectorStore, RetrievalMode
-from app.models import dense_embeddings, sparse_embeddings, reranker
+from app.models import dense_embeddings, sparse_embeddings, reranker, llm
 from langchain_core.documents import Document
 from app.config import settings
 from langchain_community.document_loaders import PyPDFLoader
 from qdrant_client.http.models import Filter, FieldCondition, MatchValue
 import re
+from langchain_core.prompts import ChatPromptTemplate
+import time
+from app.vectorstore import vector_store
 
 
 
@@ -136,20 +139,6 @@ def simple_retrieve (query: str, metadata: dict = None, k=4) -> list[Document]:
         - Query : The user's query
         - metadata : A set of metadata
     '''
-    ## Database connection
-
-    try :
-        vector_store = QdrantVectorStore.from_existing_collection(
-            url=settings.QDRANT_URL,
-            collection_name=settings.QDRANT_COLLECTION,
-            embedding=dense_embeddings,
-        )
-    except Exception as e:
-        logger.error("Failed to connect to Qdrant: %s", e)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to connect to Qdrant DB",
-        ) from e
 
     # Retrieval using embedding (dense)
     
@@ -159,22 +148,29 @@ def simple_retrieve (query: str, metadata: dict = None, k=4) -> list[Document]:
     ] if metadata else None
 
     metadata_filters = Filter(must=must_conditions) if must_conditions else None
-    
-    retriever = vector_store.as_retriever(
-        search_kwargs=
-        {
-            "k": k,
-            "filter": metadata_filters
-        }
-    )
+        
+    try:
 
-    docs = retriever.invoke(query)
-    
+        retriever = vector_store.as_retriever(
+            search_kwargs={
+                "k":k,
+                "filter": metadata_filters
+            }
+        )
+        docs = retriever.invoke(query)
+
+    except Exception as e:
+        logger.error("Qdrant search failed: %s", e)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Vector store is unavailable.",
+        ) from e
+
     
     return docs
 
 
-def hybrid_retrieve(query : str, metadata : dict = None, retrieval_mode = RetrievalMode.HYBRID, K_before_rerank:int = 20, K_after_rerank:int = 5 ) -> list[Document]:
+def hybrid_retrieve(query : str, metadata : dict = None, retrieval_mode = RetrievalMode.HYBRID, K_before_rerank:int = 20, K_after_rerank:int = 5) -> list[Document]:
 
     '''
     This is a hybrid retrieval meant to use dense and sparse vectors for similarity (with bm25)
@@ -183,26 +179,6 @@ def hybrid_retrieve(query : str, metadata : dict = None, retrieval_mode = Retrie
         - Query : The user's query
         - metadata : A set of metadata
     '''
-    
-    try :
-        vector_store = QdrantVectorStore.from_existing_collection(
-            url=settings.QDRANT_URL,
-            embedding=dense_embeddings,
-            sparse_embedding=sparse_embeddings,
-            retrieval_mode=retrieval_mode,
-            collection_name=settings.QDRANT_COLLECTION,
-        )
-    except Exception as e:
-        logger.error("Failed to connect to Qdrant: %s", e)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to connect to Qdrant DB",
-        ) from e
-    
-    #results = vector_store.similarity_search_with_score(
-    #    query,
-    #    k=20
-    #)
 
     must_conditions = [
         FieldCondition(key=key, match=MatchValue(value=val))
@@ -211,15 +187,18 @@ def hybrid_retrieve(query : str, metadata : dict = None, retrieval_mode = Retrie
 
     metadata_filters = Filter(must=must_conditions) if must_conditions else None
 
-    retriever = vector_store.as_retriever(
-        search_kwargs=
-        {
-            "k": K_before_rerank,
-            "filter": metadata_filters
-        }
-    )
+    try:
+        retriever = vector_store.as_retriever(
+            search_kwargs={"k": K_before_rerank, "filter": metadata_filters}
+        )
+        docs = retriever.invoke(query)
+    except Exception as e:
+        logger.error("Qdrant search failed: %s", e)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Vector store is unavailable.",
+        ) from e
 
-    docs = retriever.invoke(query)
 
     reranked_docs = reranking(query, docs)[:K_after_rerank]
 
@@ -249,4 +228,61 @@ def reranking(query:str, docs:list[Document]) -> list[tuple[float, float, Docume
 
 
 
+def chat(query:str, metadata : dict =None) -> str:
+    t0 = time.perf_counter()
+
     
+    SYSTEM_PROMPT = """
+        You are a question-answering assistant.
+
+        Answer the user's question using ONLY the information provided in the context.
+
+        Rules:
+        - Do not use outside knowledge.
+        - Do not invent or infer facts that are not supported by the context.
+        - If the answer cannot be found in the context, say:
+        "I don't have enough information in the provided documents to answer this question."
+        - When possible, cite the relevant source or page from the provided metadata.
+    """
+
+    USER_PROMPT = """
+        Context:
+        {context}
+
+        Question:
+        {question}
+    """
+
+    prompt = ChatPromptTemplate.from_messages([
+        ("system", SYSTEM_PROMPT),
+        ("human", USER_PROMPT)
+    ])
+
+
+    docs = hybrid_retrieve(query, metadata=metadata)
+    t_retrieve = time.perf_counter()
+
+    context = "\n\n".join(
+        doc.page_content
+        for doc in docs
+    )
+    sources = "\n".join(list(set(doc.metadata['source'] for doc in docs)))
+
+    response = llm.invoke(
+        prompt.format_messages(
+            context=context,
+            question=query
+        )
+    )
+    t_llm = time.perf_counter()
+
+    return {
+        'response' : response,
+        'answer': response.content,
+        'sources': sources,
+        "timings_ms": {
+            "retrieve_rerank": (t_retrieve - t0) * 1000,
+            "llm": (t_llm - t_retrieve) * 1000,
+            "total": (t_llm - t0) * 1000,
+        },
+    }
